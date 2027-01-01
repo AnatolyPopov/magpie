@@ -154,13 +154,16 @@ class Settings:
 
 
 def _run(argv: list[str]) -> str | None:
-    """The command's combined output, or `None` when it cannot run or fails."""
+    """Git's stdout or a version probe's combined output; `None` on failure."""
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=20, check=False)
     except OSError, subprocess.SubprocessError:
         return None
     if done.returncode != 0:
         return None
+    # Git can warn on stderr even when it successfully returns a path or value.
+    if argv[0] == "git":
+        return done.stdout
     return (done.stdout or "") + (done.stderr or "")
 
 

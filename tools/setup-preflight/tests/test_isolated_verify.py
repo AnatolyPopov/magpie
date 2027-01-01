@@ -24,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from setup_preflight import isolated_verify
+from setup_preflight import gateway, isolated_verify
 from setup_preflight.isolated_verify import Context, Verifier
 
 PIN = """\
@@ -188,6 +188,58 @@ def test_cli_prints_the_report(setup, capsys, monkeypatch) -> None:
     assert isolated_verify.main(["check", "--project-root", str(root)]) == 0
     printed = json.loads(capsys.readouterr().out)
     assert len(printed["findings"]) == 21
+
+
+def test_cli_ignores_git_warnings_when_finding_the_project(setup, capsys, monkeypatch) -> None:
+    root, _, managed = setup
+    monkeypatch.setattr(gateway, "MANAGED_SETTINGS_DIRS", (managed,))
+    start = root / ".claude"
+
+    def run(argv, **kwargs):
+        if argv == ["git", "-C", str(start), "rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(argv, 0, f"{root}\n", "warning: test diagnostic\n")
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert isolated_verify.main(["check", "--project-root", str(start)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["facts"]["project_root"] == str(root)
+    settings = {s["path"]: s["state"] for s in report["facts"]["settings"]}
+    assert settings[".claude/settings.json"] == "read"
+    statuses = {f["check"]: f["status"] for f in report["findings"]}
+    for n in ("1", "6", "8"):
+        assert statuses[n] == "pass"
+
+
+def test_cli_keeps_git_diagnostics_out_of_config_and_file_probes(setup, capsys, monkeypatch) -> None:
+    root, home, managed = setup
+    monkeypatch.setattr(gateway, "MANAGED_SETTINGS_DIRS", (managed,))
+    common = root / "common"
+    write(common / "hooks" / "pre-commit", "#!/bin/sh\nexec prek hook-impl\n")
+    outputs = Fake(
+        {
+            "core.hooksPath": f"{home}/.claude/git-hooks\n",
+            "commit.gpgsign": "true\n",
+            "--git-common-dir": f"{common}\n",
+        }
+    )
+
+    def run(argv, **kwargs):
+        if argv[0] != "git":
+            return subprocess.CompletedProcess(argv, 0, "", outputs(argv) or "")
+        stdout = "" if "ls-files" in argv else outputs(argv)
+        if stdout is None:
+            return subprocess.CompletedProcess(argv, 1, "", "")
+        return subprocess.CompletedProcess(argv, 0, stdout, "warning: test diagnostic\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert isolated_verify.main(["check", "--project-root", str(root)]) == 0
+    findings = {f["check"]: f for f in json.loads(capsys.readouterr().out)["findings"]}
+    assert "whole-user scope sub-checks" in findings["8"]["manual"]
+    assert "commit.gpgsign: true" in findings["10"]["evidence"]
+    assert "env.PREK_HOME missing" in part(findings["19"], "19d")[1]
+    assert "does not use pnpm" in part(findings["19"], "19e")[-1]
+    assert any("claude-code 2.1.210" in line for line in findings["5"]["evidence"])
 
 
 # -- check 1 ----------------------------------------------------------------
